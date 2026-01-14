@@ -1,0 +1,290 @@
+
+version: "3.9"
+
+services:
+  # Kafka broker (control plane) + REST proxy so services can use stdlib HTTP.
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.6.1
+    container_name: zookeeper
+    environment:
+      - ZOOKEEPER_CLIENT_PORT=2181
+      - ZOOKEEPER_TICK_TIME=2000
+
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    container_name: kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "29092:29092" # host access (optional)
+    environment:
+      - KAFKA_BROKER_ID=1
+      - KAFKA_ZOOKEEPER_CONNECT=zookeeper:2181
+      - KAFKA_LISTENERS=PLAINTEXT://0.0.0.0:9092,PLAINTEXT_HOST://0.0.0.0:29092
+      - KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      - KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      - KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT
+      - KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1
+
+  kafka-rest:
+    image: confluentinc/cp-kafka-rest:7.6.1
+    container_name: kafka-rest
+    depends_on:
+      - kafka
+    ports:
+      - "8082:8082"
+    environment:
+      - KAFKA_REST_HOST_NAME=kafka-rest
+      - KAFKA_REST_BOOTSTRAP_SERVERS=PLAINTEXT://kafka:9092
+      - KAFKA_REST_LISTENERS=http://0.0.0.0:8082
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    depends_on:
+      - kafka
+    ports:
+      - "8089:8080"
+    environment:
+      - KAFKA_CLUSTERS_0_NAME=local
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka:9092
+
+  # Datastores
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    environment:
+      - POSTGRES_USER=streaming
+      - POSTGRES_PASSWORD=streaming
+      - POSTGRES_DB=streaming
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./docker/db/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U streaming -d streaming" ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3.5.46-alpine
+    container_name: clickhouse
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    volumes:
+      - ch_data:/var/lib/clickhouse
+      - ./docker/db/clickhouse/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+
+  # Control-plane service: consumes stream requests (from RTMP hooks) and emits worker commands.
+  orchestrator:
+    build:
+      context: .
+      dockerfile: ./docker/orchestrator/Dockerfile
+    container_name: orchestrator
+    environment:
+      - TZ=UTC
+    command: ["--addr=:8099","--out=/srv/out","--kafka-rest=http://kafka-rest:8082",
+              "--kafka-topic-requests=stream.requests",
+              "--kafka-topic-cmd-ffmpeg=worker.commands.ffmpeg",
+              "--kafka-topic-cmd-gstreamer=worker.commands.gstreamer",
+              "--webrtc-rtmp-base=rtmp://srs:1935","--webrtc-app=live"]
+    volumes:
+      - ./out:/srv/out
+    ports:
+      - "8099:8099"
+    depends_on:
+      - kafka-rest
+
+  # State store: consumes Kafka events and persists state to Postgres/Redis/ClickHouse.
+  state-store:
+    build:
+      context: .
+      dockerfile: ./docker/state-store/Dockerfile
+    container_name: state-store
+    environment:
+      - TZ=UTC
+    command: ["--addr=:8100",
+              "--kafka-rest=http://kafka-rest:8082",
+              "--kafka-topic-requests=stream.requests",
+              "--kafka-topic-status=worker.status",
+              "--postgres-dsn=postgres://streaming:streaming@postgres:5432/streaming?sslmode=disable",
+              "--redis-addr=redis:6379",
+              "--clickhouse-url=http://clickhouse:8123",
+              "--clickhouse-db=streaming",
+              "--clickhouse-table=events"]
+    ports:
+      - "8100:8100"
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kafka-rest:
+        condition: service_started
+      redis:
+        condition: service_started
+      clickhouse:
+        condition: service_started
+  rtmp:
+    image: alfg/nginx-rtmp:latest
+    container_name: rtmp
+    ports:
+      - "1935:1935"
+      - "127.0.0.1:8083:8080"
+    volumes:
+      - ./docker/rtmp/nginx.conf:/etc/nginx/nginx.conf:ro
+    command: [ "nginx", "-g", "daemon off;" ]
+    depends_on:
+      - ingest-gateway
+
+  # Open-source WebRTC gateway (SRS). Workers can publish processed RTMP here,
+  # and players subscribe via WebRTC (WHEP/WebRTC URL).
+  srs:
+    image: ossrs/srs:6
+    container_name: srs
+    environment:
+      # IMPORTANT: set this to your host/public IP when playing from other devices.
+      # For local-only dev you can keep 127.0.0.1.
+      - CANDIDATE=${SRS_CANDIDATE:-127.0.0.1}
+    volumes:
+      - ./docker/srs/srs.conf:/usr/local/srs/conf/srs.conf:ro
+    ports:
+      - "1985:1985"           # HTTP API (includes WHEP endpoint)
+      - "8084:8080"           # Web UI / demo players
+      - "8000:8000/udp"       # WebRTC ICE/UDP
+      - "8000:8000/tcp"       # WebRTC ICE/TCP fallback
+
+  # TURN/STUN server for ICE (optional but recommended when clients are behind strict NAT).
+  turn:
+    image: coturn/coturn:4.6
+    entrypoint: [ "turnserver" ]
+    command: [ "-c", "/etc/coturn/turnserver.conf" ]
+    volumes:
+      - ./docker/turn/turnserver.conf:/etc/coturn/turnserver.conf:ro
+    ports:
+      - "3478:3478/udp"
+      - "3478:3478/tcp"
+    restart: unless-stopped
+
+  ingest-gateway:
+    build:
+      context: .
+      dockerfile: ./docker/ingest-gateway/Dockerfile
+    container_name: ingest-gateway
+    environment:
+      - TZ=UTC
+    command: ["--addr=:8080","--out=/srv/out","--rtmp-base=rtmp://rtmp:1935","--app=live",
+              "--webrtc-rtmp-base=rtmp://srs:1935","--webrtc-app=live",
+              "--kafka-rest=http://kafka-rest:8082","--kafka-topic-requests=stream.requests",
+              "--default-engine=gstreamer"]
+    volumes:
+      - ./out:/srv/out
+    ports:
+      - "8080:8080"
+    depends_on:
+      - orchestrator
+      - ffmpeg-worker
+      - gstreamer-worker
+
+  ffmpeg-worker:
+    build:
+      context: .
+      dockerfile: ./docker/ffmpeg-worker/Dockerfile
+    container_name: ffmpeg-worker
+    volumes:
+      - ./out:/srv/out
+    ports:
+      - "8091:8091"
+    command: ["--addr=:8091"]
+    environment:
+      - KAFKA_REST_URL=http://kafka-rest:8082
+      - KAFKA_TOPIC_COMMANDS=worker.commands.ffmpeg
+      - KAFKA_TOPIC_STATUS=worker.status
+
+  gstreamer-worker:
+    build:
+      context: .
+      dockerfile: ./docker/gstreamer-worker/Dockerfile
+    container_name: gstreamer-worker
+    volumes:
+      - ./out:/srv/out
+    ports:
+      - "8092:8092"
+    command: ["--addr=:8092"]
+    environment:
+      - KAFKA_REST_URL=http://kafka-rest:8082
+      - KAFKA_TOPIC_COMMANDS=worker.commands.gstreamer
+      - KAFKA_TOPIC_STATUS=worker.status
+
+  # Monitoring stack (Prometheus + Grafana + Loki).
+  prometheus:
+    image: prom/prometheus:v2.51.2
+    container_name: prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./docker/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+
+  loki:
+    image: grafana/loki:2.9.6
+    container_name: loki
+    ports:
+      - "3100:3100"
+    command: ["-config.file=/etc/loki/loki-config.yml"]
+    volumes:
+      - ./docker/monitoring/loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+
+  promtail:
+    image: grafana/promtail:2.9.6
+    container_name: promtail
+    depends_on:
+      - loki
+    command: ["-config.file=/etc/promtail/promtail-config.yml"]
+    volumes:
+      - ./docker/monitoring/promtail/promtail-config.yml:/etc/promtail/promtail-config.yml:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+      - loki
+    environment:
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
+    volumes:
+      - ./docker/monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+
+  hls-server:
+    image: nginx:1.25-alpine
+    container_name: hls-server
+    ports:
+      - "8088:8088"
+    volumes:
+      - ./docker/hls-server/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./out:/srv/out:ro
+    depends_on:
+      - ingest-gateway
+
+volumes:
+  pg_data: {}
+  redis_data: {}
+  ch_data: {}

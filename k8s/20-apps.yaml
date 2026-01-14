@@ -1,0 +1,561 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rtmp-nginx-conf
+  namespace: streaming
+data:
+  nginx.conf: |
+    worker_processes  auto;
+    events { worker_connections  1024; }
+
+    rtmp {
+        server {
+            listen 1935;
+            chunk_size 4096;
+
+            application live {
+                live on;
+                record off;
+
+                # Notify ingest-gateway when publishing starts/stops.
+                on_publish http://ingest-gateway:8080/v1/hooks/on_publish;
+                on_publish_done http://ingest-gateway:8080/v1/hooks/on_publish_done;
+            }
+        }
+    }
+
+    http {
+        server {
+            listen 8080;
+            location /stat {
+                rtmp_stat all;
+                rtmp_stat_stylesheet stat.xsl;
+            }
+            location /stat.xsl {
+                root /usr/share/nginx/html;
+            }
+        }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: srs-conf
+  namespace: streaming
+data:
+  srs.conf: |
+    listen              1935;
+    max_connections     1000;
+    daemon              off;
+
+    http_api {
+        enabled         on;
+        listen          1985;
+    }
+
+    http_server {
+        enabled         on;
+        listen          8080;
+        dir             ./objs/nginx/html;
+    }
+
+    rtc_server {
+        enabled         on;
+        listen          8000;
+        candidate       $CANDIDATE;
+    }
+
+    vhost __defaultVhost__ {
+        rtc {
+            enabled     on;
+            rtmp_to_rtc on;
+        }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: turn-conf
+  namespace: streaming
+data:
+  turnserver.conf: |
+    listening-port=3478
+    fingerprint
+    lt-cred-mech
+
+    # Static dev credentials (DO NOT use in production)
+    user=webrtc:webrtc
+    realm=local
+
+    # Reduce attack surface
+    no-cli
+    no-multicast-peers
+    no-loopback-peers
+
+    # Logging
+    verbose
+    log-file=stdout
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orchestrator
+  namespace: streaming
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: orchestrator
+  template:
+    metadata:
+      labels:
+        app: orchestrator
+    spec:
+      containers:
+        - name: orchestrator
+          image: local-streaming/orchestrator:dev
+          args:
+            - "--addr=:8099"
+            - "--out=/srv/out"
+            - "--kafka-rest=http://kafka-rest:8082"
+            - "--kafka-topic-requests=stream.requests"
+            - "--kafka-topic-cmd-ffmpeg=worker.commands.ffmpeg"
+            - "--kafka-topic-cmd-gstreamer=worker.commands.gstreamer"
+            - "--webrtc-rtmp-base=rtmp://srs:1935"
+            - "--webrtc-app=live"
+          ports:
+            - containerPort: 8099
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8099
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8099
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: out
+              mountPath: /srv/out
+      volumes:
+        - name: out
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orchestrator
+  namespace: streaming
+spec:
+  selector:
+    app: orchestrator
+  ports:
+    - name: http
+      port: 8099
+      targetPort: 8099
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: state-store
+  namespace: streaming
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: state-store
+  template:
+    metadata:
+      labels:
+        app: state-store
+    spec:
+      containers:
+        - name: state-store
+          image: local-streaming/state-store:dev
+          args:
+            - "--addr=:8100"
+            - "--kafka-rest=http://kafka-rest:8082"
+            - "--kafka-topic-requests=stream.requests"
+            - "--kafka-topic-status=worker.status"
+            - "--postgres-dsn=postgres://streaming:streaming@postgres:5432/streaming?sslmode=disable"
+            - "--redis-addr=redis:6379"
+            - "--clickhouse-url=http://clickhouse:8123"
+            - "--clickhouse-db=streaming"
+            - "--clickhouse-table=events"
+          ports:
+            - containerPort: 8100
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8100
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8100
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: state-store
+  namespace: streaming
+spec:
+  selector:
+    app: state-store
+  ports:
+    - name: http
+      port: 8100
+      targetPort: 8100
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingest-gateway
+  namespace: streaming
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ingest-gateway
+  template:
+    metadata:
+      labels:
+        app: ingest-gateway
+    spec:
+      containers:
+        - name: ingest-gateway
+          image: local-streaming/ingest-gateway:dev
+          args:
+            - "--addr=:8080"
+            - "--out=/srv/out"
+            - "--rtmp-base=rtmp://rtmp:1935"
+            - "--app=live"
+            - "--webrtc-rtmp-base=rtmp://srs:1935"
+            - "--webrtc-app=live"
+            - "--kafka-rest=http://kafka-rest:8082"
+            - "--kafka-topic-requests=stream.requests"
+            - "--default-engine=gstreamer"
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: out
+              mountPath: /srv/out
+      volumes:
+        - name: out
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ingest-gateway
+  namespace: streaming
+spec:
+  selector:
+    app: ingest-gateway
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ffmpeg-worker
+  namespace: streaming
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: ffmpeg-worker
+  template:
+    metadata:
+      labels:
+        app: ffmpeg-worker
+    spec:
+      containers:
+        - name: ffmpeg-worker
+          image: local-streaming/ffmpeg-worker:dev
+          args: ["--addr=:8091"]
+          ports:
+            - containerPort: 8091
+          env:
+            - name: KAFKA_REST_URL
+              value: "http://kafka-rest:8082"
+            - name: KAFKA_TOPIC_COMMANDS
+              value: "worker.commands.ffmpeg"
+            - name: KAFKA_TOPIC_STATUS
+              value: "worker.status"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8091
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8091
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: out
+              mountPath: /srv/out
+      volumes:
+        - name: out
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ffmpeg-worker
+  namespace: streaming
+spec:
+  selector:
+    app: ffmpeg-worker
+  ports:
+    - name: http
+      port: 8091
+      targetPort: 8091
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gstreamer-worker
+  namespace: streaming
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gstreamer-worker
+  template:
+    metadata:
+      labels:
+        app: gstreamer-worker
+    spec:
+      containers:
+        - name: gstreamer-worker
+          image: local-streaming/gstreamer-worker:dev
+          args: ["--addr=:8092"]
+          ports:
+            - containerPort: 8092
+          env:
+            - name: KAFKA_REST_URL
+              value: "http://kafka-rest:8082"
+            - name: KAFKA_TOPIC_COMMANDS
+              value: "worker.commands.gstreamer"
+            - name: KAFKA_TOPIC_STATUS
+              value: "worker.status"
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8092
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8092
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          volumeMounts:
+            - name: out
+              mountPath: /srv/out
+      volumes:
+        - name: out
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gstreamer-worker
+  namespace: streaming
+spec:
+  selector:
+    app: gstreamer-worker
+  ports:
+    - name: http
+      port: 8092
+      targetPort: 8092
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rtmp
+  namespace: streaming
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rtmp
+  template:
+    metadata:
+      labels:
+        app: rtmp
+    spec:
+      containers:
+        - name: rtmp
+          image: alfg/nginx-rtmp:latest
+          ports:
+            - containerPort: 1935
+            - containerPort: 8080
+          volumeMounts:
+            - name: nginx-conf
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+      volumes:
+        - name: nginx-conf
+          configMap:
+            name: rtmp-nginx-conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rtmp
+  namespace: streaming
+spec:
+  selector:
+    app: rtmp
+  ports:
+    - name: rtmp
+      port: 1935
+      targetPort: 1935
+    - name: http-stats
+      port: 8080
+      targetPort: 8080
+  type: NodePort
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: srs
+  namespace: streaming
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: srs
+  template:
+    metadata:
+      labels:
+        app: srs
+    spec:
+      containers:
+        - name: srs
+          image: ossrs/srs:6
+          env:
+            - name: CANDIDATE
+              value: "127.0.0.1" # change to your public IP/DNS
+          ports:
+            - containerPort: 1935
+            - containerPort: 1985
+            - containerPort: 8080
+            - containerPort: 8000
+              protocol: UDP
+            - containerPort: 8000
+              protocol: TCP
+          volumeMounts:
+            - name: srs-conf
+              mountPath: /usr/local/srs/conf/srs.conf
+              subPath: srs.conf
+      volumes:
+        - name: srs-conf
+          configMap:
+            name: srs-conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: srs
+  namespace: streaming
+spec:
+  selector:
+    app: srs
+  type: NodePort
+  ports:
+    - name: rtmp
+      port: 1935
+      targetPort: 1935
+    - name: http-api
+      port: 1985
+      targetPort: 1985
+    - name: http-ui
+      port: 8080
+      targetPort: 8080
+    - name: webrtc-udp
+      port: 8000
+      targetPort: 8000
+      protocol: UDP
+    - name: webrtc-tcp
+      port: 8000
+      targetPort: 8000
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: turn
+  namespace: streaming
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: turn
+  template:
+    metadata:
+      labels:
+        app: turn
+    spec:
+      containers:
+        - name: turn
+          image: coturn/coturn:4.6.2
+          args: ["-n", "--log-file=stdout", "--config=/etc/coturn/turnserver.conf"]
+          ports:
+            - containerPort: 3478
+              protocol: UDP
+            - containerPort: 3478
+              protocol: TCP
+          volumeMounts:
+            - name: turn-conf
+              mountPath: /etc/coturn/turnserver.conf
+              subPath: turnserver.conf
+      volumes:
+        - name: turn-conf
+          configMap:
+            name: turn-conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: turn
+  namespace: streaming
+spec:
+  selector:
+    app: turn
+  type: NodePort
+  ports:
+    - name: turn-udp
+      port: 3478
+      targetPort: 3478
+      protocol: UDP
+    - name: turn-tcp
+      port: 3478
+      targetPort: 3478
+      protocol: TCP
